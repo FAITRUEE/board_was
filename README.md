@@ -27,7 +27,10 @@ Spring Boot + MySQL 기반 통합 협업 플랫폼 백엔드 API 서버입니다
 - 팀 기반 편집 방 생성/조회/삭제
 - WebSocket(STOMP) 실시간 동시 편집
   - `/app/collab-room/{roomId}/edit` → `/topic/collab-room/{roomId}`
+- 현재 편집 중인 팀원 목록 실시간 표시 (JOIN/LEAVE 때 서버가 전체 목록 전송)
+- 편집 세션 정리: 연결 끊김 감지(SessionDisconnectEvent), 5분 주기 비활성 세션 정리, 서버 재시작 시 초기화
 - 내용 자동 저장 (PUT API)
+- **버전 기록**: 5분 간격 자동 스냅샷 · 수동 저장 · 미리보기 · 복원(복원 전 상태도 자동 저장), 같은 내용은 중복 저장 안 함
 - 편집 완료 시 게시글로 발행 (카테고리/태그 지정)
 - 팀원만 접근 가능 (fetch join으로 N+1 없이 권한 검증)
 
@@ -38,7 +41,7 @@ Spring Boot + MySQL 기반 통합 협업 플랫폼 백엔드 API 서버입니다
 - 체크리스트 (추가/토글/삭제)
 - 카드 댓글
 - 담당자 지정, 마감일 관리
-- WebSocket 카드 이동 실시간 동기화
+- 실시간 동기화: 카드·체크리스트·댓글 변경을 REST로 저장한 뒤 서버가 `/topic/kanban/{boardId}`로 이벤트 발행 → 다른 팀원 화면이 다시 불러옴
 
 ### 🤖 AI 작성 도우미
 - Ollama API 연동 (로컬 LLM)
@@ -54,7 +57,7 @@ Spring Boot + MySQL 기반 통합 협업 플랫폼 백엔드 API 서버입니다
 | Framework | Spring Boot 3.2.1 |
 | Security | Spring Security, JWT (HS512), BCrypt |
 | ORM | Spring Data JPA, Hibernate |
-| DB | MySQL 8.0, Flyway 마이그레이션 (V1~V9) |
+| DB | MySQL 8.0, Flyway 마이그레이션 (V1~V10) |
 | 실시간 | WebSocket, STOMP, SockJS |
 | Build | Gradle 8.x |
 | AI | Ollama REST API |
@@ -214,19 +217,21 @@ erDiagram
 
     edit_session {
         bigint id PK
-        varchar session_id
-        bigint post_id
+        varchar target_type "POST | COLLAB_ROOM"
+        bigint target_id
         bigint user_id
+        varchar session_id
         datetime connected_at
         datetime last_active
     }
 
     edit_history {
         bigint id PK
+        bigint room_id FK
+        bigint user_id FK
+        varchar title
         text content_snapshot
         varchar change_description
-        bigint post_id
-        bigint user_id
         datetime created_at
     }
 
@@ -238,6 +243,7 @@ erDiagram
     users ||--o{ team_member       : "팀 소속"
     users ||--o{ kanban_card_comment : "댓글 작성"
     users ||--o{ collab_rooms      : "방 생성"
+    users ||--o{ edit_history      : "버전 저장"
 
     %% ── 게시글 관계 ──
     categories ||--o{ posts        : "카테고리"
@@ -252,6 +258,7 @@ erDiagram
     team       ||--o{ team_member  : "구성원"
     team       ||--o{ kanban_board : "보드"
     team       ||--o{ collab_rooms : "편집 방"
+    collab_rooms ||--o{ edit_history : "버전 기록"
     kanban_board ||--o{ kanban_card : "카드"
     users      ||--o{ kanban_card  : "담당자(assigned_to)"
     users      ||--o{ kanban_card  : "생성자(created_by)"
@@ -268,7 +275,8 @@ src/main/java/com/example/board/
 ├── config/
 │   ├── SecurityConfig.java          # CORS, JWT 필터, 엔드포인트 권한
 │   ├── WebConfig.java               # MVC 설정
-│   └── WebSocketConfig.java         # STOMP 브로커 설정
+│   ├── WebSocketConfig.java         # STOMP 브로커 설정
+│   └── WebSocketEventListener.java  # 연결 끊김·주기 정리·재시작 시 편집 세션 정리
 │
 ├── controller/
 │   ├── AuthController.java
@@ -307,6 +315,8 @@ src/main/java/com/example/board/
 │   ├── KanbanCardRepository.java
 │   ├── KanbanCardCommentRepository.java
 │   ├── CollabRoomRepository.java    # findActiveRoomsByUserId, findByIdWithTeamAndMembers
+│   ├── EditSessionRepository.java   # 실시간 편집 접속자
+│   ├── EditHistoryRepository.java   # 버전 기록
 │   ├── PostLikeRepository.java
 │   └── PostAttachmentRepository.java
 │
@@ -324,7 +334,9 @@ src/main/java/com/example/board/
 │   ├── KanbanCard.java
 │   ├── KanbanCardComment.java
 │   ├── ChecklistItem.java
-│   └── CollabRoom.java              # 공동 편집 방 엔티티
+│   ├── CollabRoom.java              # 공동 편집 방 엔티티
+│   ├── EditSession.java             # 편집 접속자 (target_type: POST / COLLAB_ROOM)
+│   └── EditHistory.java             # 공동 편집 방 버전 스냅샷
 │
 ├── dto/
 │   ├── request/
@@ -337,10 +349,11 @@ src/main/java/com/example/board/
 │   │   ├── CollabRoomCreateRequest.java
 │   │   ├── CollabRoomContentRequest.java
 │   │   ├── CollabRoomPublishRequest.java
-│   │   └── CollabRoomResponse.java
+│   │   ├── CollabRoomResponse.java
+│   │   └── EditHistoryResponse.java
 │   └── websocket/
 │       ├── CollaborativeEditMessage.java
-│       └── KanbanCardMoveMessage.java
+│       └── KanbanBoardEventMessage.java  # 칸반 변경 이벤트
 │
 ├── security/
 │   ├── JwtTokenProvider.java
@@ -382,13 +395,16 @@ GET    /api/collab-rooms/{roomId}         # 방 상세
 PUT    /api/collab-rooms/{roomId}/content # 내용 저장 { title, content }
 POST   /api/collab-rooms/{roomId}/publish # 게시글 발행 { categoryId, tags }
 DELETE /api/collab-rooms/{roomId}         # 방 삭제
+GET    /api/collab-rooms/{roomId}/history                     # 버전 기록 (최근 50개)
+POST   /api/collab-rooms/{roomId}/history                     # 현재 버전 저장 { description }
+POST   /api/collab-rooms/{roomId}/history/{historyId}/restore # 버전 복원
 ```
 
 ### WebSocket (STOMP)
 ```
 연결: /ws (SockJS)
 
-# 공동 편집 방
+# 공동 편집 방 (JOIN / LEAVE / CONTENT_CHANGE, JOIN·LEAVE 응답에 현재 편집자 목록 포함)
 발행: /app/collab-room/{roomId}/edit
 구독: /topic/collab-room/{roomId}
 
@@ -396,9 +412,9 @@ DELETE /api/collab-rooms/{roomId}         # 방 삭제
 발행: /app/post/{postId}/edit
 구독: /topic/post/{postId}
 
-# 칸반 카드 이동
-발행: /app/kanban/{boardId}/move
+# 칸반 보드 이벤트 (서버 발행 전용 — 변경은 REST API로)
 구독: /topic/kanban/{boardId}
+이벤트: CARD_CREATED · CARD_UPDATED · CARD_MOVED · CARD_DELETED · CHECKLIST_CHANGED · COMMENT_CHANGED
 ```
 
 ### 카테고리
@@ -429,15 +445,18 @@ GET    /api/teams/my
 POST   /api/teams
 GET    /api/teams/{id}
 GET    /api/teams/{id}/members
-POST   /api/teams/{id}/invite
-DELETE /api/teams/{id}
+POST   /api/teams/{id}/members            # 팀원 초대 { email, role } (OWNER/ADMIN)
+DELETE /api/teams/{id}/members/{memberId} # 팀원 제거 (OWNER/ADMIN)
+DELETE /api/teams/{id}                    # 팀 삭제 (OWNER)
 ```
 
 ### 칸반
 ```
 GET    /api/kanban/boards/my
+GET    /api/kanban/teams/{teamId}/boards
 POST   /api/kanban/boards
 GET    /api/kanban/boards/{boardId}
+DELETE /api/kanban/boards/{boardId}
 POST   /api/kanban/boards/{boardId}/cards
 PUT    /api/kanban/boards/{boardId}/cards/{cardId}
 DELETE /api/kanban/boards/{boardId}/cards/{cardId}
@@ -456,15 +475,18 @@ DELETE /api/kanban/boards/{boardId}/cards/{cardId}/comments/{commentId}
 
 | 버전 | 내용 |
 |------|------|
-| V1 | users, posts, comments, post_likes |
-| V2 | categories |
-| V3 | post_attachments |
-| V4 | tags, post_tags |
-| V5 | team, team_members |
-| V6 | kanban_boards, kanban_cards, checklist_items |
-| V7 | 카드 태그, 담당자 필드 추가 |
-| V8 | kanban_card_comments |
+| V1 | user |
+| V2 | post |
+| V3 | comment |
+| V4 | tag, post_tag |
+| V5 | 첨부파일 |
+| V6 | team, team_member |
+| V7 | kanban (보드·카드·체크리스트·카드 댓글) |
+| V8 | 실시간 편집 (edit_session, edit_history 초기안) |
 | V9 | collab_rooms |
+| V10 | edit_session · edit_history 재설계 (target_type 기반 세션, 방 기준 버전 기록) |
+
+> 참고: 엔티티 테이블(`users`, `posts` 등)은 현재 JPA `ddl-auto: update`로 생성되며, V1·V2 마이그레이션의 테이블명과 다릅니다(정리 예정).
 
 ---
 
@@ -522,13 +544,14 @@ FLUSH PRIVILEGES;
 **인증 필요**
 - 게시글 작성/수정/삭제, 좋아요
 - 댓글 작성/수정/삭제
-- `/api/teams/**`, `/api/kanban/**`, `/api/collab-rooms/**`
+- `/api/teams/**`, `/api/collab-rooms/**`
+- 칸반 API는 컨트롤러에서 로그인 사용자를 사용합니다 (`SecurityConfig`에서 `/api/kanban/**`를 인증 필수로 바꾸는 작업 예정)
 
 ---
 
 ## 👨‍💻 개발자
 - **이름**: 이성진
-- **기간**: 2026.01 ~ 2026.01
+- **기간**: 2026.01 ~ 2026.09 (2026.05 공동 편집 방, 2026.09 실시간 세션 정리·버전 기록·칸반 실시간 동기화)
 - **역할**: Full-Stack Developer
 
 ---
