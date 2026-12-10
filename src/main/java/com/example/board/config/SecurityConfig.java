@@ -77,8 +77,8 @@ public class SecurityConfig {
                         // ✅ 태그 - 모두 허용
                         .requestMatchers("/api/tags/**").permitAll()
 
-                        // ✅ 칸반 보드 - 모두 허용 (필요시 authenticated()로 변경)
-                        .requestMatchers("/api/kanban/**").permitAll()
+                        // ✅ 칸반 보드 - 인증 필요 (컨트롤러가 로그인 사용자를 씀, 토큰 없으면 500 나던 문제)
+                        .requestMatchers("/api/kanban/**").authenticated()
 
                         // ✅ 팀 API - 인증 필요
                         .requestMatchers("/api/teams/**").authenticated()

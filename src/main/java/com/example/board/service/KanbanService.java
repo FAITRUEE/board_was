@@ -367,7 +367,7 @@ public class KanbanService {
             throw new IllegalStateException("접근 권한이 없습니다");
         }
 
-        KanbanChecklistItem item = checklistItemRepository.findById(itemId)
+        KanbanChecklistItem item = checklistItemRepository.findByIdAndCard_Id(itemId, cardId)
                 .orElseThrow(() -> new IllegalArgumentException("체크리스트 아이템을 찾을 수 없습니다: " + itemId));
 
         item.setCompleted(!item.getCompleted());
@@ -423,7 +423,10 @@ public class KanbanService {
 
     @Transactional
     public void deleteComment(Long boardId, Long cardId, Long commentId, Long currentUserId) {
-        KanbanCardComment comment = commentRepository.findById(commentId)
+        cardRepository.findByIdAndBoard_Id(cardId, boardId)
+                .orElseThrow(() -> new IllegalArgumentException("카드를 찾을 수 없습니다: " + cardId));
+
+        KanbanCardComment comment = commentRepository.findByIdAndCard_Id(commentId, cardId)
                 .orElseThrow(() -> new IllegalArgumentException("댓글을 찾을 수 없습니다: " + commentId));
 
         if (!comment.getUser().getId().equals(currentUserId)) {
@@ -445,7 +448,9 @@ public class KanbanService {
             throw new IllegalStateException("접근 권한이 없습니다");
         }
 
-        checklistItemRepository.deleteById(itemId);
+        KanbanChecklistItem item = checklistItemRepository.findByIdAndCard_Id(itemId, cardId)
+                .orElseThrow(() -> new IllegalArgumentException("체크리스트 아이템을 찾을 수 없습니다: " + itemId));
+        checklistItemRepository.delete(item);
 
         log.info("체크리스트 아이템 삭제 완료 - itemId: {}", itemId);
 
