@@ -505,9 +505,19 @@ GRANT ALL PRIVILEGES ON boarddb.* TO 'boarduser'@'localhost';
 FLUSH PRIVILEGES;
 ```
 
+### 비밀값 넣기
+
+DB 비밀번호와 JWT 키는 저장소에 넣지 않습니다. 환경 변수로 주거나, 프로젝트 폴더에 `secrets.properties`를 만들어 넣으면 됩니다(`.gitignore`에 포함).
+
+```properties
+# secrets.properties (커밋하지 않음)
+spring.datasource.password=your_password
+jwt.secret=256bit 이상 임의 문자열
+```
+
 ### 환경 변수
 
-`application.yml`은 아래 환경 변수를 참조합니다:
+`application.properties`·`application.yml`은 아래 환경 변수를 참조합니다:
 
 | 변수 | 설명 | 기본값 |
 |------|------|--------|
@@ -544,8 +554,9 @@ FLUSH PRIVILEGES;
 **인증 필요**
 - 게시글 작성/수정/삭제, 좋아요
 - 댓글 작성/수정/삭제
-- `/api/teams/**`, `/api/collab-rooms/**`
-- 칸반 API는 컨트롤러에서 로그인 사용자를 사용합니다 (`SecurityConfig`에서 `/api/kanban/**`를 인증 필수로 바꾸는 작업 예정)
+- `/api/teams/**`, `/api/collab-rooms/**`, `/api/kanban/**`
+- 칸반 체크리스트·댓글은 그 카드에 속한 항목인지 확인한 뒤 수정·삭제합니다 (다른 보드의 항목 id로 조작하지 못하게)
+- 오류 응답에 스택 트레이스를 넣지 않습니다 (`include-stacktrace=never`)
 
 ---
 
